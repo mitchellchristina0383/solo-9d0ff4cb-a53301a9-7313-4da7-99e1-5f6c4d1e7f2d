@@ -7,3 +7,6 @@ node_modules/
 npm-debug.log*
 .DS_Store
 *.log
+# 现场复盘页运行时 JSON 数据（Docker 卷 / 本地自测产物）
+data/
+*.json.lock

@@ -8,6 +8,9 @@ Flask 演练页把「按秒接入 / 发单 / 逾期」过程离散化，自动�
 - 后端：Flask + 纯 Python 调度引擎（记忆化动态规划，无外部服务依赖）
 - 前端：原生 HTML/CSS/JS（无构建步骤、无 CDN 依赖，离线可用）
 - 部署：Docker Compose 一键启动
+- 另有独立的 **现场复盘页 `/review`**：录入逾期扫码编号/扫码秒/期限，分批录入两个 AP
+  对同一把盘点枪的连通/断连时段，按秒自动判定「全程断连 / 继续查发单 / 待补查」，
+  支持单笔查询、整批浏览与撤掉误录批次后按剩余批次重算（见下文「现场复盘页」）。
 
 ## 快速开始（Docker Compose，推荐）
 
@@ -15,8 +18,10 @@ Flask 演练页把「按秒接入 / 发单 / 逾期」过程离散化，自动�
 docker compose up --build
 ```
 
-启动后浏览器打开 <http://localhost:5000> 。容器内由 gunicorn 提供服务，
-`docker compose logs -f` 可看日志，`docker compose down` 停止。
+启动后浏览器打开 <http://localhost:5000> （调度演练台）；现场复盘页在
+<http://localhost:5000/review> ，两页顶栏互相有入口。容器内由 gunicorn 提供服务，
+`docker compose logs -f` 可看日志，`docker compose down` 停止（复盘数据保存在
+命名卷 `review-data`，`docker compose down -v` 才会一并删除）。
 
 > 端口映射为 `5000:5000`，如被占用可修改 `docker-compose.yml` 的 `ports`。
 
@@ -126,39 +131,121 @@ AP 时段调重叠，初排可能全部按时；调紧则会出现更多逾期�
 重排余下记录，返回合并后的 `rows/delivered/overdue/joins/stats` 与
 `failure`、`preserved`。该接口无状态，可对任意当前 `joins` 调用。
 
+## 现场复盘页（`/review`）
+
+演练台顶栏右侧「🛠 现场复盘页」进入；复盘页顶栏可返回调度演练台。该页用于
+**逾期扫码的事后归因**：值班员录入一笔已逾期扫码的编号、扫码秒与期限，再分
+多个批次录入 AP-A（`ap1`）/ AP-B（`ap2`）对同一把盘点枪的连通（`connected`）
+或断连（`disconnected`）时段。
+
+### 判定口径（实现于 `reviewengine.py`，纯函数 `judge()`）
+
+- 时间一律是**已对齐的班次整数秒**（允许 0–86400）；所有时段与判定窗口
+  `[扫码秒, 期限]` 都是**闭区间，含两端**（`[15,15]` 只覆盖第 15 秒）。
+- 对窗口内每一秒、每个 AP，汇总**当前剩余全部批次**的记录（差分事件扫描，
+  跨批次重叠按秒合并）：
+  - 覆盖记录状态一致 → 确认 `connected` / `disconnected`；
+  - 无记录覆盖 → `unknown / missing`（**缺记录**）；
+  - 多条覆盖记录状态不一致 → `unknown / conflict`（**相互矛盾**）；
+    矛盾秒按未知处理，其中夹着的「连通」记录**不算确认连通**。
+- 结论优先级：
+  1. 窗口内每秒、两个 AP 都确认断连 → `full_disconnect`（**全程断连**）；
+  2. 否则任一 AP 有任意一秒确认连通 → `check_dispatch`（**继续查发单**）；
+  3. 其余 → `pending`（**待补查**），并把每个 AP 的未知秒合并为时段列出，
+     区分「缺记录」与「记录矛盾」。
+- **撤掉一批误录日志**：`DELETE .../batches/<bid>` 后该批次从存储删除，判定
+  按剩余批次重算；被撤批次与其他批次重叠的秒，仍由其他批次的记录按同一规则
+  判断（判定函数只依赖传入批次，天然满足）。
+- 页面左侧是整批复盘单列表（结论徽章、窗口、批次数）与按编号/枪号的搜索框
+  （回车定位单笔，也支持 `/review?code=编号` 直达）；右侧是单笔详情：结论横幅、
+  三结论规则卡、两 AP 秒级状态条（分段按秒比例）、待补查时段表、确认连通证据
+  表、≤120 秒窗口的逐秒核对表、批次清单（每批可「撤掉此批」）与补录表单
+  （可先「预览判定」再提交）。另有「载入示例复盘」按钮幂等写入三套示例，
+  分别演示三种结论。
+
+### 复盘 HTTP API
+
+所有请求/响应均为 JSON；校验错误 400、不存在 404，响应同样是
+`{"ok":false,"error":"..."}`。字段名对常见别名（`scan_code/state/start_sec`、
+中文枚举「连通/断连」、`AP-A/AP-B`、数字字符串等）做了宽容归一化，规范输出
+使用上述小写字段。
+
+- `GET /review`：复盘页。
+- `GET /api/review/cases`：整批列表，返回 `{ok, cases:[摘要...], summary:{...}}`，
+  摘要含 `verdict/verdict_label/batch_count/entry_count/pending_count`。
+- `POST /api/review/cases`：新建复盘单，体如
+  `{"code":"YS-01","scan_sec":10,"deadline":20,"gun":"盘点枪 G-07",
+    "batches":[ {"label":"第1批","entries":[...]} ]}`（`batches` 可省略或随单
+  带入首批）；编号唯一，重复返回 400。返回 `{ok, case:{...含 batches 与 judgment}}`。
+- `GET /api/review/cases/<cid>`：单笔详情（含全部批次与完整 `judgment`）。
+- `DELETE /api/review/cases/<cid>`：删除整单及其全部批次。
+- `POST /api/review/cases/<cid>/batches`：补录一个批次，体为
+  `{"label":"...","entries":[{"ap":"ap1","status":"disconnected","start":10,"end":20}]}`；
+  返回更新后的完整 `case`（含重算判定）。
+- `DELETE /api/review/cases/<cid>/batches/<bid>`：撤掉一批，返回剩余批次重算后的
+  完整 `case`；批次不存在返回 404。
+- `POST /api/review/judge`：**无状态判定预览**，体为
+  `{"case":{"code":...,"scan_sec":...,"deadline":...},"batches":[...]}`
+  （也接受扁平字段），返回 `{ok, judgment}`，不落库。
+- `POST /api/review/seed`：幂等载入三套示例复盘（固定编号 `SCAN-DEMO-01..03`）。
+
+### 复盘数据存储
+
+复盘数据保存在服务端 JSON 文件（默认 `/workspace/data/review_store.json`，
+可用环境变量 `REVIEW_DATA_FILE` 覆盖；Docker Compose 中为
+`/app/data/review_store.json` 并挂载命名卷 `review-data`）。`ReviewStore`
+用进程内 `RLock` + `fcntl.flock` 跨进程排他锁 + 临时文件原子替换，因此
+gunicorn 多 worker 下并发读写一致（已用 24 并发建单压测验证）。
+
 ## 测试与自测
 
 ```bash
-# 单元/API 测试（24 项，含 250 组 DP↔暴力对拍）
+# 单元/API 测试（52 项：演练引擎 24 + 复盘引擎/API 28；含 250 组 DP↔暴力对拍）
 pip install pytest
 python -m pytest tests/ -q
 
-# 网页全链路自测（进程内 test client，34 项断言）
+# 演练台网页全链路自测（进程内 test client，34 项断言）
 python scripts/selftest_web.py --inproc
 
-# 对正在运行的服务做 HTTP 黑盒自测（34 项断言）
+# 复盘页全链路自测（进程内，56 项断言：补录/冲突/撤批前后判定、错误契约、种子幂等）
+python scripts/selftest_review.py --inproc
+
+# 对正在运行的服务做 HTTP 黑盒自测（演练台 34 项 / 复盘页 56 项）
 python app.py &
 python scripts/selftest_web.py --base http://127.0.0.1:5000
+python scripts/selftest_review.py --base http://127.0.0.1:5000
 
-# 真实 DOM 点击自测（需要 jsdom；24 项断言，会点击时间线关联按钮）
+# 真实 DOM 点击自测（需要 jsdom；演练台 24 项、复盘页 31 项）
 npm install jsdom            # 或把 jsdom 装到 /tmp/jsdomtest（脚本有回退路径）
 node scripts/web_click_selftest.mjs --base http://127.0.0.1:5000
+node scripts/review_click_selftest.mjs --base http://127.0.0.1:5000
 ```
+
+复盘自测的核心叙事固定为：建单 `10–20s` 无记录（待补查）→ B1（AP-A 断连
+10–14、AP-B 断连 10–20）→ B2（AP-A 断连 15–20）补录后**全程断连** →
+录入冲突批 B3（AP-A 连通 12–18，与 B1/B2 重叠）后**待补查（矛盾 12–18）** →
+**撤掉 B3 后恢复全程断连**，且 `12–18` 重叠秒仍由 B1/B2 判定；另有一单验证
+「AP-B 第 15s 确认连通 → 继续查发单」。
 
 ## 目录结构
 
 ```
 .
-├── app.py                     # Flask 路由与应用工厂
-├── simengine.py               # 配置校验、DP 优化、逐秒仿真、失败续排
+├── app.py                     # Flask 路由与应用工厂（演练 + 复盘 API）
+├── simengine.py               # 演练配置校验、DP 优化、逐秒仿真、失败续排
+├── reviewengine.py            # 复盘归一化、秒级聚合判定、JSON 文件存储（多 worker 安全）
 ├── templates/index.html       # 演练页（Jinja + 注入示例配置）
-├── static/css/styles.css      # 样式（响应式）
-├── static/js/app.js           # 表单、渲染、点击失败续排交互
-├── tests/                     # pytest：引擎语义/最优性/API 契约
-├── scripts/selftest_web.py    # HTTP/进程内网页自测
-├── scripts/web_click_selftest.mjs  # jsdom 真实点击自测
+├── templates/review.html      # 现场复盘页（建单/整批列表/单笔详情/批次录入）
+├── static/css/styles.css      # 样式（响应式，含复盘页状态条/徽章/表格）
+├── static/js/app.js           # 演练页表单、渲染、点击失败续排交互
+├── static/js/review.js        # 复盘页列表/查询/判定渲染/补录预览/撤批交互
+├── tests/                     # pytest：演练引擎/API（24）+ 复盘引擎/API（28）
+├── scripts/selftest_web.py   # 演练页 HTTP/进程内网页自测（34 项）
+├── scripts/selftest_review.py # 复盘页 HTTP/进程内自测（56 项，含撤冲突批前后对照）
+├── scripts/web_click_selftest.mjs       # 演练页 jsdom 真实点击自测（24 项）
+├── scripts/review_click_selftest.mjs    # 复盘页 jsdom 真实点击自测（31 项）
 ├── requirements.txt
 ├── Dockerfile
-├── docker-compose.yml
+├── docker-compose.yml         # 含 review-data 命名卷与 REVIEW_DATA_FILE
 └── .dockerignore
 ```

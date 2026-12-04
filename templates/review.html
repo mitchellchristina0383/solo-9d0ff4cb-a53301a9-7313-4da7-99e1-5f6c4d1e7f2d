@@ -1,0 +1,226 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>现场复盘 · 逾期扫码 AP 连通核对 · 冷库门 Wi-Fi 演练台</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/styles.css') }}">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">🛠</div>
+        <div class="brand-text">
+          <h1>现场复盘 · 逾期扫码的两 AP 连通核对</h1>
+          <p>值班员录入逾期扫码编号、扫码秒与期限，再分批录入 AP-A / AP-B 对同一盘点枪的连通或断连时段；
+             时间为已对齐的班次整数秒、区间含两端；按「每秒两 AP 状态」自动给出全程断连 / 继续查发单 / 待补查结论，误录批次可整批撤掉并重算。</p>
+        </div>
+      </div>
+      <div class="topbar-meta">
+        <a class="topnav-link" href="/">🧊 返回调度演练台</a>
+        <span>闭区间 · 含两端</span>
+        <span>矛盾秒按未知</span>
+      </div>
+    </div>
+  </header>
+
+  <main class="review-layout">
+    <!-- ======================== 左：新建 + 整批列表 ======================== -->
+    <aside class="panel review-side" aria-labelledby="reviewListTitle">
+      <h2 id="reviewListTitle" class="panel-title"><span class="step-no">1</span> 复盘单 · 整批浏览 / 单笔查询</h2>
+
+      <form id="caseForm" class="case-form" novalidate>
+        <fieldset class="group">
+          <legend>录入一笔已逾期扫码</legend>
+          <label class="field">
+            <span>扫码编号 <em class="req">*</em></span>
+            <input id="caseCode" name="code" type="text" maxlength="40" placeholder="例如 YS-20261203-08" autocomplete="off" required>
+          </label>
+          <div class="field-row">
+            <label class="field">
+              <span>扫码秒 <em class="req">*</em></span>
+              <span class="input-suffix">
+                <input id="caseScan" name="scan_sec" type="number" min="0" max="86400" step="1" placeholder="10" inputmode="numeric" required>
+                <em>班次秒</em>
+              </span>
+            </label>
+            <label class="field">
+              <span>期限秒 <em class="req">*</em></span>
+              <span class="input-suffix">
+                <input id="caseDeadline" name="deadline" type="number" min="0" max="86400" step="1" placeholder="20" inputmode="numeric" required>
+                <em>班次秒</em>
+              </span>
+            </label>
+          </div>
+          <label class="field">
+            <span>盘点枪标识（可选）</span>
+            <input id="caseGun" name="gun" type="text" maxlength="40" placeholder="例如 盘点枪 G-07" autocomplete="off">
+          </label>
+          <button type="submit" id="createCaseBtn" class="btn btn-primary btn-block">＋ 建立复盘单并开始补录批次</button>
+        </fieldset>
+      </form>
+
+      <div class="search-box">
+        <input id="caseSearch" type="search" placeholder="按扫码编号 / 盘点枪查单笔…" aria-label="查询单笔复盘单">
+        <button type="button" id="searchClearBtn" class="search-clear" title="清除查询" aria-label="清除查询" hidden>✕</button>
+      </div>
+
+      <div class="review-list-meta">
+        <span id="listSummary" class="list-summary">加载中…</span>
+        <button type="button" id="seedBtn" class="btn btn-ghost btn-sm">载入示例复盘</button>
+      </div>
+
+      <div id="caseList" class="case-list" aria-live="polite">
+        <div class="loading-row">正在读取复盘单…</div>
+      </div>
+
+      <details class="rule-box review-rules">
+        <summary>判定口径（点击展开）</summary>
+        <ul>
+          <li>时间都是与班次对齐的整数秒；所有时段为闭区间 <code>[开始, 结束]</code>，<b>两端秒都计入</b>。</li>
+          <li>判定窗口为 <code>[扫码秒, 期限]</code>；对每个秒分别汇总两个 AP 在<b>当前剩余全部批次</b>中的记录。</li>
+          <li>同一 AP 某秒没有任何记录 → <b>缺记录（未知）</b>；多条记录状态不一致 → <b>矛盾（未知）</b>，矛盾里的连通记录不算确认连通。</li>
+          <li>窗口内每秒、两个 AP 都一致确认断连 → <span class="verdict-text v-full">全程断连</span>。</li>
+          <li>任一 AP 有任意一秒确认连通 → <span class="verdict-text v-dispatch">继续查发单</span>。</li>
+          <li>其余情况 → <span class="verdict-text v-pending">待补查</span>，并列出需要补查的 AP 与合并后的时段。</li>
+          <li>撤掉一批误录日志后按剩余批次重算；与被撤批次重叠的秒仍由其他批次的记录判断。</li>
+        </ul>
+      </details>
+    </aside>
+
+    <!-- ======================== 右：单笔详情与批次录入 ======================== -->
+    <section class="panel review-main" aria-label="复盘单笔详情与批次录入">
+      <div id="detailEmpty" class="empty-state">
+        <div class="empty-mark" aria-hidden="true">📋</div>
+        <h2>选择左侧复盘单查看单笔判定</h2>
+        <p>新建一笔逾期扫码，或点击「载入示例复盘」查看三种结论的完整演算；
+           也可以在左侧搜索框输入扫码编号直接定位单笔。</p>
+      </div>
+
+      <div id="detailWrap" hidden>
+        <div class="detail-head">
+          <div class="detail-title-block">
+            <h2 class="detail-code" id="detailTitle"><span id="detailCode">–</span></h2>
+            <div class="detail-meta" id="detailMeta"></div>
+          </div>
+          <div class="detail-head-actions">
+            <span id="verdictBadge" class="verdict-badge">–</span>
+            <button type="button" id="deleteCaseBtn" class="btn btn-danger-ghost btn-sm">删除整单</button>
+          </div>
+        </div>
+
+        <div id="verdictBanner" class="verdict-banner" role="status" aria-live="polite"></div>
+
+        <div class="verdict-cards" id="verdictCards">
+          <div class="vc vc-full" data-verdict="full_disconnect">
+            <span class="vc-icon" aria-hidden="true">⛔</span>
+            <div><b>全程断连</b><p>扫码到期限每秒，AP-A、AP-B 均确认断连。</p></div>
+          </div>
+          <div class="vc vc-dispatch" data-verdict="check_dispatch">
+            <span class="vc-icon" aria-hidden="true">🔎</span>
+            <div><b>继续查发单</b><p>任一 AP 有一秒确认连通，转查发单链路。</p></div>
+          </div>
+          <div class="vc vc-pending" data-verdict="pending">
+            <span class="vc-icon" aria-hidden="true">🧩</span>
+            <div><b>待补查</b><p>存在缺记录或矛盾秒，按下方时段补录核对。</p></div>
+          </div>
+        </div>
+
+        <div class="card strip-card">
+          <div class="card-title">
+            <span>两 AP 逐秒状态条（窗口 <span id="stripWindow">–</span>）</span>
+            <span class="card-hint">色块宽度按秒数比例；悬停看具体秒与依据</span>
+          </div>
+          <div id="apStrips" class="ap-strips"></div>
+          <div class="strip-legend">
+            <span><i class="ss ss-disc"></i>确认断连</span>
+            <span><i class="ss ss-conn"></i>确认连通</span>
+            <span><i class="ss ss-missing"></i>缺记录（未知）</span>
+            <span><i class="ss ss-conflict"></i>记录矛盾（未知）</span>
+          </div>
+        </div>
+
+        <div class="tables-grid review-tables">
+          <div class="card table-card">
+            <h3 class="table-title">待补查的 AP 与时段 <span class="count-badge badge-bad" id="pendingBadge">0</span></h3>
+            <div class="table-wrap data-wrap">
+              <table class="data-table" id="pendingTable">
+                <thead>
+                  <tr><th>AP</th><th>未知原因</th><th>待补查时段（闭区间）</th><th class="num">秒数</th></tr>
+                </thead>
+                <tbody id="pendingBody"></tbody>
+              </table>
+            </div>
+          </div>
+          <div class="card table-card">
+            <h3 class="table-title">确认连通证据 <span class="count-badge badge-ok" id="evidenceBadge">0</span></h3>
+            <div class="table-wrap data-wrap">
+              <table class="data-table" id="evidenceTable">
+                <thead>
+                  <tr><th>AP</th><th>确认连通时段（闭区间）</th><th class="num">秒数</th></tr>
+                </thead>
+                <tbody id="evidenceBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <div class="card grid-card" id="gridCard" hidden>
+          <details>
+            <summary class="grid-summary">逐秒核对表（<span id="gridWindowLabel"></span>，每秒一行）</summary>
+            <div class="table-wrap data-wrap grid-wrap">
+              <table class="data-table second-table" id="secondTable">
+                <thead><tr><th class="num">秒 t</th><th>AP-A 状态</th><th>AP-B 状态</th></tr></thead>
+                <tbody id="secondBody"></tbody>
+              </table>
+            </div>
+          </details>
+        </div>
+
+        <div class="card batches-card">
+          <div class="card-title">
+            <span>已录入的日志批次 <span class="count-badge" id="batchBadge">0</span></span>
+            <span class="card-hint">撤掉一批误录日志后，判定按剩余批次自动更新</span>
+          </div>
+          <div id="batchList" class="batch-list"></div>
+        </div>
+
+        <div class="card batch-form-card">
+          <div class="card-title"><span>＋ 分批补录两个 AP 的连通 / 断连时段</span></div>
+          <form id="batchForm" novalidate>
+            <label class="field batch-label-field">
+              <span>批次名称（可选，例如「AP 日志导出第 2 批」）</span>
+              <input id="batchLabel" type="text" maxlength="60" placeholder="给这一批日志起个便于核对的名字" autocomplete="off">
+            </label>
+            <div class="table-wrap batch-entry-wrap">
+              <table class="record-table batch-entry-table">
+                <thead>
+                  <tr><th class="col-ap">AP</th><th class="col-status">状态</th><th>开始秒</th><th>结束秒</th><th class="col-del"></th></tr>
+                </thead>
+                <tbody id="batchEntryRows"></tbody>
+              </table>
+            </div>
+            <button type="button" id="addEntryBtn" class="btn btn-ghost btn-block btn-sm">＋ 添加一条时段</button>
+            <div class="form-actions batch-form-actions">
+              <button type="button" id="previewJudgeBtn" class="btn btn-ghost">先预览判定</button>
+              <button type="submit" id="addBatchBtn" class="btn btn-primary">提交本批并重算判定</button>
+            </div>
+            <div id="previewBox" class="preview-box" hidden></div>
+            <div id="reviewErrorBox" class="error-box" role="alert" hidden></div>
+          </form>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <span>现场复盘页 · 判定引擎 <code>reviewengine.py</code> · 接口 <code>GET /api/review/cases</code> /
+      <code>POST /api/review/cases/&lt;id&gt;/batches</code> /
+      <code>DELETE /api/review/cases/&lt;id&gt;/batches/&lt;bid&gt;</code> /
+      <code>POST /api/review/judge</code> · 数据存于服务端 JSON（Docker 卷 <code>/app/data</code>）</span>
+  </footer>
+
+  <script src="{{ url_for('static', filename='js/review.js') }}"></script>
+</body>
+</html>

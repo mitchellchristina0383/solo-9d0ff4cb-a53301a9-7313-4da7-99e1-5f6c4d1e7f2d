@@ -14,9 +14,12 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 # 再拷应用代码（纯标准库 + Flask，无前端构建步骤）
-COPY simengine.py app.py ./
+COPY simengine.py reviewengine.py app.py ./
 COPY templates ./templates
 COPY static ./static
+
+# 现场复盘 JSON 存储目录（compose 中挂载命名卷 review-data 到 /app/data）
+RUN mkdir -p /app/data
 
 EXPOSE 5000
 

@@ -157,3 +157,201 @@ node scripts/web_click_selftest.mjs --base http://127.0.0.1:5000
 # 容器交付
 docker compose up --build       # 浏览器打开 http://localhost:5000
 ```
+
+---
+
+# 七、现场复盘页增量（2026-12-04 交付）
+
+> 任务：在演练台新增「现场复盘页」。值班员录入已逾期扫码编号、扫码秒、期限，
+> 再分批录入两个 AP 对同一把盘点枪的连通/断连时段；时间用已对齐班次秒、区间含
+> 两端；同一 AP 缺记录或记录矛盾的秒视为未知；扫码到期限每秒都能确认两个 AP
+> 断连 → 全程断连；任一 AP 有一秒确认连通 → 提示继续查发单；其余列出待补查的
+> AP 与时段；网页可查单笔或看整批，可撤掉一批误录日志，撤后按剩余批次更新判定，
+> 重叠时段仍按其他批次记录判断；Docker Compose 启动；交付前核对改动并自测补录
+> 与撤掉冲突批次前后的判定，写明实现、实测与未完成项。
+
+## 7.1 实现内容
+
+### 新增 `reviewengine.py`（纯 Python，仅标准库）
+
+- **归一化/校验**：`normalize_case()`（编号非空且唯一、扫码秒/期限为 0..86400
+  整数秒、扫码 ≤ 期限、枪号/备注长度）、`normalize_batch()`/`normalize_entry()`
+  （每批 1–100 条；AP 规范为 `ap1/ap2`，兼容 `AP-A/AP-B、ap-1、接入点一、A/B`
+  等别名；状态规范为 `connected/disconnected`，兼容 `state/连通/断连/断开/online/
+  offline/布尔 connected` 与数字字符串秒；开始 ≤ 结束，闭区间）。非法输入抛
+  `ReviewError`（HTTP 400），不存在抛 `ReviewNotFound`（404）。
+- **秒级聚合判定** `aggregate_ap()`/`judge()`：对每个 AP 用闭区间差分事件扫描
+  （`[a,b]` 在 `a` 加计数、`b+1` 减计数），把窗口 `[scan,deadline]` 切成 maximal
+  同态分段；每段按覆盖计数分类为确认连通 / 确认断连 / 缺记录未知 / 矛盾未知，
+  相邻同因分段合并。结论严格按需求优先级：两 AP 全窗每秒均确认断连 →
+  `full_disconnect（全程断连）`；否则任一 AP 存在确认连通段 →
+  `check_dispatch（继续查发单）`；否则 `pending（待补查）`，并输出每个 AP 的
+  未知时段（区分 `missing/conflict`，合并相邻秒）与确认连通证据段、中文摘要、
+  ≤120 秒窗口的逐秒网格 `grid` 与 joint 计数。矛盾秒即使含连通记录也不算连通。
+- **存储** `ReviewStore`：单 JSON 文件（默认 `data/review_store.json`，
+  `REVIEW_DATA_FILE` 可覆盖），进程内 `RLock` + `fcntl.flock` 跨进程锁 +
+  临时文件 `os.replace` 原子写；提供列表（按 seq 倒序）、详情、按编号查、
+  建单（可带首批）、补批、撤批、删单、幂等 `seed_demo()`（三套固定编号示例，
+  分别覆盖三种结论）。
+
+### `app.py` 接线（应用工厂可注入存储，测试用临时文件）
+
+- 新页面路由 `GET /review`；复盘 API：`GET /api/review/cases`（整批列表+汇总
+  计数）、`POST /api/review/cases`（建单，可随带 batches）、
+  `GET /api/review/cases/<cid>`（单笔详情含 judgment）、
+  `DELETE /api/review/cases/<cid>`、`POST /api/review/cases/<cid>/batches`
+  （补录并重算）、`DELETE /api/review/cases/<cid>/batches/<bid>`（撤批并重算）、
+  `POST /api/review/judge`（无状态预览）、`POST /api/review/seed`。
+- 复盘错误统一结构化返回 400/404/500 中文 `error`；原有演练路由与行为零改动。
+
+### 前端 `templates/review.html` + `static/js/review.js` + `styles.css` 追加样式
+
+- 左栏：建单表单（编号/扫码秒/期限/枪号，前后端双校验）、按编号/枪号搜索框
+  （输入过滤、回车唯一定位、清除按钮）、整批复盘单列表（结论徽章、窗口、批/条
+  计数、待补查段数、当前选中高亮）、「载入示例复盘」、判定口径折叠说明。
+- 右栏单笔详情：编号与元信息芯片、结论徽章 + 彩色结论横幅（使用后端中文 summary）、
+  三结论规则卡（当前结论高亮）、两 AP 按秒比例的状态条（确认断连红/确认连通绿/
+  缺记录灰/矛盾紫斜纹，悬停看秒与依据，带刻度轴与图例）、待补查 AP+时段表、
+  确认连通证据表、≤120 秒逐秒核对表（折叠）、批次清单（每批条目表 +
+  「🗑 撤掉此批」，`confirm` 二次确认，事件委托）、补录批次动态行（AP/状态下拉、
+  起止秒、增删行，默认两行分别为 AP-A/AP-B 断连）、「先预览判定」（调
+  `/api/review/judge` 展示补录后结论）与「提交本批并重算」、轻提示 toast、
+  内联错误框；支持 `/review?code=编号` 直达。所有用户文本经 `escapeHtml`；
+  无 CDN/外部依赖；响应式（≤1180 单列、≤720 状态条/表格堆叠）。
+- 演练台 `templates/index.html` 顶栏新增「🛠 现场复盘页」入口；复盘页顶栏有
+  「← 返回调度演练台」。
+- 并发健壮性：`review.js` 增加选择代次 `selectSeq`，丢弃过期的详情异步响应，
+  建单/删单主动作作废旧请求，批次提交/撤批按 cid 一致性守卫并刷新左侧摘要——
+  这是在 DOM 自测中发现「种子载入自动选单与快速建单竞态会抢选 currentId」后
+  加的防护（详见 7.3 实测中的排查）。
+
+### 容器与测试/自测
+
+- `Dockerfile`：`COPY simengine.py reviewengine.py app.py ./` 并 `mkdir /app/data`。
+- `docker-compose.yml`：新增 `REVIEW_DATA_FILE=/app/data/review_store.json`
+  与命名卷 `review-data:/app/data`（重建容器不丢复盘数据；`down -v` 才清卷）；
+  端口/healthcheck/gunicorn 2 worker 不变。`.gitignore` 忽略 `data/`、锁文件。
+- 新增 `tests/test_review.py`（28 项）：引擎语义（空单待补查、全程断连、闭区间
+  端点、缺记录合并、单秒连通转查发单、矛盾≠连通、跨批共识合并、撤冲突批恢复且
+  重叠由余批判断、存储端到端重读一致、种子三结论且幂等、别名兼容、6 类校验、
+  重复编号/404）与 API 全流程（页面/静态契约、建单→B1→B2→B3 冲突→撤 B3 的
+  完整 HTTP 链路、judge 预览与中文枚举、400/404、seed 幂等）。
+- 新增 `scripts/selftest_review.py`（56 项断言，支持 `--inproc` 与 `--base`
+  HTTP 黑盒，自带隔离临时库/共享库清理），完整编码任务要求的「补录与撤掉冲突
+  批次前后判定」叙事。
+- 新增 `scripts/review_click_selftest.mjs`（jsdom 真实 DOM，31 项）：加载真实
+  `/review` 与 `review.js`，点种子、建单、填批、预览、提交冲突、撤批、搜索、
+  表单校验、删单，校验渲染与请求载荷、无未捕获异常。
+
+## 7.2 自测叙事（与需求逐条对应）
+
+固定窗口扫码 10s–期限 20s（闭区间 11 秒）：
+
+1. 建单无批次 → `pending`，待补查列出 AP1/AP2 均 `missing 10–20`。
+2. 补 B1：AP-A 断连 `[10,14]`、AP-B 断连 `[10,20]` → `pending`，仅剩
+   AP-A `missing 15–20`。
+3. 补 B2：AP-A 断连 `[15,20]` → `full_disconnect`；AP-A 两段跨批合并为
+   `[10,20]` 11 秒一致断连；joint `both_disconnected=11`。
+4. 另一单：AP-A 全断；AP-B 断 `[10,14]`、**连通 `[15,15]`（端点单秒）**、
+   断 `[16,20]` → `check_dispatch`，证据精确为 AP-B `15–15`。
+5. 给主单录冲突/误录批 B3：AP-A 连通 `[12,18]`，与 B1 的 `[12,14]`、B2 的
+   `[15,18]` 断连重叠 → `pending`，待补查恰为 AP-A `conflict 12–18`（7 秒），
+   连通证据为空；逐秒网格 t=12 为 unknown/conflict、t=10 仍 confirmed
+   disconnected。
+6. 撤掉 B3 → `full_disconnect`，批次只剩 B1/B2；`[12,18]` 重叠秒仍由
+   B1/B2 判定，AP-A 分段恢复为 `[10,20]` 整段断连。
+7. 错误契约：扫码晚于期限 400、未知 AP 400、开始晚于结束 400、重复撤批 404、
+   查无此单 404；`/api/review/judge` 接受中文枚举与字符串秒。
+
+## 7.3 实测结果（本环境实际执行，2026-12-03/04）
+
+环境：Linux 容器 uid 1001，无 root；系统 Python 3.11.2（无 pip/venv 模块），
+经 get-pip 在 `/tmp/venv` 装 Flask 3.1.3、pytest 9.2.0、gunicorn 23.0.0
+（与 requirements 范围一致）；Node v22.23.4，jsdom 24.1.3 装在
+`/tmp/jsdomtest`（npm 缓存改到 `/tmp/npmcache` 绕过家目录不可写）；
+**无 docker 二进制/守护进程**；PyPI、npm registry 可达。
+
+| 验证 | 命令 | 结果 |
+| --- | --- | --- |
+| 全量 pytest | `/tmp/venv/bin/python -m pytest tests/ -q` | **52 passed**（原 24 + 新增 28） |
+| 复盘自测·进程内 | `python scripts/selftest_review.py --inproc` | **56/56 PASS**，退出码 0 |
+| 复盘自测·Flask dev HTTP | `REVIEW_DATA_FILE=/tmp/review-http.json python app.py`（:5000）后 `selftest_review.py --base :5000` | **56/56 PASS** |
+| 演练台回归·HTTP | 同上服务 `selftest_web.py --base :5000` | **34/34 PASS** |
+| 容器同款 WSGI（gunicorn 2 worker） | `REVIEW_DATA_FILE=/tmp/review-gunicorn.json gunicorn -b 127.0.0.1:5001 -w 2 app:app`，对其连跑两次复盘 HTTP 自测 | 两次均 **56/56 PASS**（建单→补批→撤批跨请求落到不同 worker 仍一致，证明文件锁存储有效） |
+| 演练台回归·gunicorn | `selftest_web.py --base :5001` | **34/34 PASS** |
+| 并发写入压测 | 8 线程并发 POST 24 笔带批次复盘单到 :5001 | 24/24 返回 200、id 唯一；列表 24 笔全在且均 `full_disconnect`；JSON 文件合法（3 示例+24）；清理后 0 残留 |
+| 复盘页真实 DOM | `node scripts/review_click_selftest.mjs --base :5001` | **31/31 PASS**，无未捕获脚本异常 |
+| 演练页 DOM 回归 | `node scripts/web_click_selftest.mjs --base :5001` | **24/24 PASS**（含点击 J1 续排全链路） |
+| 静态/语法/配置 | `py_compile app.py reviewengine.py scripts/selftest_review.py`；`node --check` 两个 mjs 与 review.js；PyYAML 解析 compose | 全部 OK；compose 含 `5000:5000`、`REVIEW_DATA_FILE`、`review-data:/app/data` 与顶层卷；Dockerfile 三个 COPY 的文件均存在 |
+
+排查中发现并修复的两个真实前端问题（均由自测驱动）：
+
+1. **默认时段行 AP 重复**：补录表单初始化/提交后重置为两行 `{}`，而
+   `entryRowHTML` 对空行默认 `ap1`，导致两行都是 AP-A（DOM 自测第一跑
+   10/11，现象是两 AP 全断连提交后仍判待补查）。已改为默认 `[{ap:'ap1'},
+   {ap:'ap2'}]`，并在 DOM 自测加默认 AP 断言；修复后该流程通过。
+2. **种子载入与快速建单的异步抢选**：DOM 自测先点「载入示例复盘」再立刻建单，
+   种子流程末尾 `loadList(selectId=SCAN-DEMO-01)` 的详情请求晚于建单完成，
+   把 `currentId` 抢成示例单，后续冲突批被误 POST 到 `SCAN-DEMO-01`（其窗口
+   20–40 与冲突段 12–18 不相交被裁剪，页面仍显示全程断连，诊断时看到该示例
+   单累积 5 批）。页面侧已加 `selectSeq` 代次守卫与 cid 一致性守卫；自测侧
+   改为等 `#detailCode` 变为 `SCAN-DEMO-01`（种子流程落定）后再建单；并已用
+   引擎重建干净示例库。修复后 DOM 31/31，且连续多跑示例库批次计数保持
+   2/1/2 不被污染。
+
+核对改动：新增 `reviewengine.py`、`templates/review.html`、
+`static/js/review.js`、`tests/test_review.py`、`scripts/selftest_review.py`、
+`scripts/review_click_selftest.mjs`；修改 `app.py`（+复盘路由/工厂注入）、
+`templates/index.html`（顶栏入口）、`static/css/styles.css`（复盘样式）、
+`Dockerfile`（拷贝新引擎）、`docker-compose.yml`（数据卷/环境变量）、
+`.gitignore`（忽略 data/锁）、`README.md`（复盘章节/API/命令/目录）、
+`DELIVERY.md`（本节）。`/workspace/data` 未被本地测试创建（所有 HTTP 验证均用
+`/tmp` 数据文件，pytest 用 `tmp_path`，进程内自测用临时目录）。
+
+## 7.4 Docker Compose 情况（如实说明）
+
+- `Dockerfile`/`docker-compose.yml` 已按需求更新（新引擎入镜像、`review-data`
+  命名卷、`REVIEW_DATA_FILE`、healthcheck 仍打 `/api/health`）；在有 Docker
+  的机器执行 `docker compose up --build` 后，<http://localhost:5000/> 为演练台、
+  <http://localhost:5000/review> 为复盘页，数据持久化在卷中。
+- **本沙箱仍无 Docker**（无 docker 二进制、无 dockerd/socket），未能实际执行
+  `docker compose up --build` 与镜像构建。等价验证：以 `requirements.txt`
+  范围内的 gunicorn 23.0.0 按 Docker CMD 同款命令（`--bind 0.0.0.0:5000
+  --workers 2 app:app`，本地绑 127.0.0.1:5001）实际启动，用文件存储环境变量
+  模拟容器内 `/app/data/review_store.json` 的多 worker 读写路径，跑完复盘 56 项
+  与演练 34 项 HTTP 自测、31+24 项 jsdom DOM 自测及 24 并发压测；compose YAML
+  与 Dockerfile 引用已静态核对。唯一未做的是 `python:3.12-slim` 镜像内构建本身
+  （本地验证用系统 Python 3.11 + venv）。
+
+## 7.5 未完成项 / 已知边界
+
+1. **未实际跑 Docker Compose**（环境无 Docker 且此前 Docker Hub 不可达）；
+   建议目标机器首次 `docker compose up --build` 时观察构建与 healthcheck。
+2. 本次未安装 Playwright/Chromium 做真实浏览器截图走查；前端交互由 jsdom
+   真实加载页面与 `review.js` 的 31 项点击/渲染断言覆盖，CSS 沿用既有设计
+   变量与组件类并经选择器/类名契约断言，视觉细节建议在目标浏览器快速过一眼。
+3. 复盘存储为单 JSON 文件 + 文件锁，面向单机/单容器的值班演练规模（单批
+   ≤100 条、单单 ≤100 批、秒上限 86400）；若未来要多副本水平扩展或多人
+   高并发，应把 `ReviewStore` 换成 SQLite/共享数据库（判定引擎与 API 不受影响）。
+4. AP 模型固定为需求中的两个 AP（`ap1/ap2`，默认名 AP-A/AP-B，引擎/存储支持
+   每单 `ap_names` 改名）；页面未提供增删第三个 AP 的 UI（需求明确为两个 AP）。
+5. 时间口径是离散整数班次秒、闭区间；未建模亚秒与时钟漂移（依赖值班员录入的
+   「已对齐班次秒」），与演练台 60 秒模型相互独立。
+6. 按协作约定**未执行 git commit**；当前工作区保留全部改动（仓库基线的索引
+   删除/未跟踪形态为初始归档状态，本次新增/修改文件均在工作区），等待确认后提交。
+
+## 7.6 本增量复现命令（/workspace 下）
+
+```bash
+/tmp/venv/bin/python -m pytest tests/ -q                      # 52 passed
+/tmp/venv/bin/python scripts/selftest_review.py --inproc      # 56/56
+# 容器同款入口等价验证：
+REVIEW_DATA_FILE=/tmp/review-gunicorn.json \
+  /tmp/venv/bin/gunicorn --bind 127.0.0.1:5001 --workers 2 app:app &
+/tmp/venv/bin/python scripts/selftest_review.py --base http://127.0.0.1:5001
+/tmp/venv/bin/python scripts/selftest_web.py --base http://127.0.0.1:5001
+node scripts/review_click_selftest.mjs --base http://127.0.0.1:5001
+node scripts/web_click_selftest.mjs --base http://127.0.0.1:5001
+# 目标机器交付：
+docker compose up --build      # / 演练台，/review 现场复盘页
+```

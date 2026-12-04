@@ -9,6 +9,10 @@ services:
       - "5000:5000"
     environment:
       - TZ=Asia/Shanghai
+      # 现场复盘页的 JSON 数据文件（ReviewStore）；挂载命名卷保证多 worker/重建不丢
+      - REVIEW_DATA_FILE=/app/data/review_store.json
+    volumes:
+      - review-data:/app/data
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/api/health', timeout=3)"]
@@ -16,3 +20,6 @@ services:
       timeout: 5s
       retries: 6
       start_period: 5s
+
+volumes:
+  review-data:
